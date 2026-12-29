@@ -1,13 +1,24 @@
-# The weekly alarm: are the California listings still real, current, legal licences?
+# The weekly job: keep the California listings real, current, legal licences.
 #
 # Every Monday (and on demand) every listing is audited against the LIVE state register
-# (tools/audit-ca.mjs). The run ends in one of four states:
-#   clean  - every listing matches, nothing new: green, nothing pushed
-#   new    - listings all match, new licensed shops exist: green + refreshed data on
-#            auto/licence-refresh + an issue linking the one-click PR
-#   drift  - a live listing is stale (licence no longer Active, expired, moved): RED (GitHub
-#            emails the owner) + the same refreshed, re-audited branch + issue
-#   error  - the audit could not run (register unreachable/partial): RED, nothing changed
+# (tools/audit-ca.mjs). If anything moved, a fresh copy is fetched, checked four ways, and
+# PUBLISHED BY ITSELF (owner, 2026-12-28: "make the Monday updates automatic").
+#
+#   nothing changed          green, nothing pushed
+#   changed, checks pass     green: assets/data/ca.json is pushed to master, Render deploys it,
+#                            and the job waits until the LIVE site serves exactly that file
+#   changed, a check stops   RED (GitHub emails the owner), the live site is left alone, and the
+#                            refreshed data waits on auto/licence-refresh with an issue
+#   the audit could not run  RED (register unreachable or partial), nothing changed
+#
+# The checks, in order: 1 the audit still catches planted fakes, 2 the fresh copy matches the
+# register, 3 the change is an ordinary week's size and shape (tools/publish-guard.mjs, run again
+# right before the push), 4 the real page works with the new file (tests/fg-probe.mjs), 5 the
+# publish job fetches the list AGAIN itself and it has to be the same one that was checked.
+#
+# Only the publish job can write to master. Its key lives in the "licence-publish" environment,
+# which master alone may use. That job runs no outside packages, and it publishes its own fetch,
+# never a file handed over by the job that does. master stays protected for everyone else.
 #
 # Fire drill: run it by hand with drill = true. A fake listing is planted into the audit so the
 # whole red path runs on its own branch (auto/licence-refresh-drill) and a "DRILL:" issue.
@@ -16,40 +27,58 @@ name: Weekly licence audit
 
 on:
   schedule:
-    - cron: "0 14 * * 1" # Mondays 14:00 UTC = 6 AM Pacific (7 AM in summer)
+    # Mondays 14:30 UTC = 6:30 AM Pacific (7:30 in summer). The register was seen refreshing itself
+    # at 4 minutes past the hour, so stay clear of it: a refresh in the middle of a run would stop it.
+    - cron: "30 14 * * 1"
   workflow_dispatch:
     inputs:
       drill:
         description: "Fire drill: plant a fake listing so the whole red path runs"
         type: boolean
         default: false
+      publish_now:
+        description: "Publish a fresh copy even if no listing changed (every check still applies)"
+        type: boolean
+        default: false
 
-permissions:
-  contents: write # push the refresh branch
-  issues: write # raise or update the issue
-  actions: write # keep-alive: re-enable this workflow so the schedule is not paused
+permissions: {}
 
 concurrency:
   group: licence-audit
   cancel-in-progress: false
 
 jobs:
-  audit:
+  # GitHub pauses schedules in a public repo after 60 days without activity. Best effort only.
+  keep-alive:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    permissions:
+      actions: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      # GitHub pauses schedules in a public repo after 60 days without activity. Best effort only.
       - name: Keep the schedule alive
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/licence-audit.yml/enable"
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      failing: ${{ steps.audit.outputs.failing }}
+      new_shops: ${{ steps.audit.outputs.new_shops }}
+      publish: ${{ steps.refresh.outputs.publish }}
+      safe: ${{ steps.gate.outcome == 'success' && steps.page.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
 
       # A check that cannot fail is not a check. It must exit 1 AND name both planted fakes;
       # a crash (exit 2) or a pass means this run's verdict cannot be trusted.
@@ -92,71 +121,181 @@ jobs:
 
       - name: Re-fetch from the register and audit the result
         id: refresh
-        if: steps.verdict.outputs.state == 'drift' || steps.verdict.outputs.state == 'new'
+        if: steps.verdict.outputs.state != 'clean' || inputs.publish_now
+        env:
+          PUBLISH_NOW: ${{ inputs.publish_now }}
         run: |
+          cp assets/data/ca.json "$RUNNER_TEMP/ca_live.json"
           node tools/fetch-ca.mjs
           set +e
           node tools/audit-ca.mjs assets/data/ca.json
           code=$?
           set -e
           if [ "$code" -ne 0 ]; then
-            echo "::error::The re-fetched data did not pass the audit (exit $code) - nothing was pushed. Read this step's log."
+            echo "::error::The re-fetched data did not pass the audit (exit $code) - nothing was published. Read this step's log."
             exit 1
           fi
           # fetch-ca.mjs stamps fetchedAt every run, so compare the LISTINGS, not the file
-          git show HEAD:assets/data/ca.json > "$RUNNER_TEMP/ca_before.json"
-          changed=$(node -e 'const fs = require("fs"); const a = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).listings; const b = JSON.parse(fs.readFileSync("assets/data/ca.json", "utf8")).listings; process.stdout.write(JSON.stringify(a) === JSON.stringify(b) ? "false" : "true")' "$RUNNER_TEMP/ca_before.json")
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
-          echo "Listings changed: $changed"
+          changed=$(node -e 'const fs = require("fs"); const [a, b] = process.argv.slice(1).map((f) => JSON.stringify(JSON.parse(fs.readFileSync(f, "utf8")).listings)); process.stdout.write(String(a !== b))' "$RUNNER_TEMP/ca_live.json" assets/data/ca.json)
+          publish=$changed
+          if [ "$PUBLISH_NOW" = "true" ]; then publish=true; fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Listings changed: $changed, publish: $publish"
 
-      - name: Push the refreshed data and raise the issue
-        if: steps.refresh.outcome == 'success' && (steps.refresh.outputs.changed == 'true' || inputs.drill)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CHANGED: ${{ steps.refresh.outputs.changed }}
-          DRILL: ${{ inputs.drill }}
-          FAILING: ${{ steps.audit.outputs.failing }}
-          NEW_SHOPS: ${{ steps.audit.outputs.new_shops }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      - name: Keep the refreshed copy for the next job
+        if: steps.refresh.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: licence-data
+          path: assets/data/ca.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: "Safety check: an ordinary week's change, and the gate itself still stops bad ones"
+        id: gate
+        if: steps.refresh.outcome == 'success'
+        continue-on-error: true
+        run: |
+          node --test tests/publish-guard.test.mjs
+          node tools/publish-guard.mjs "$RUNNER_TEMP/ca_live.json" assets/data/ca.json
+
+      - name: "Safety check: the real page works with the new list"
+        id: page
+        if: steps.refresh.outcome == 'success'
+        continue-on-error: true
+        run: |
+          npm install --no-save --no-package-lock --no-audit --no-fund playwright@1.63.0
+          npx playwright install --with-deps --only-shell chromium
+          python3 -m http.server 8877 --bind 127.0.0.1 > /dev/null 2>&1 &
+          for _ in $(seq 1 20); do curl -sf -o /dev/null http://127.0.0.1:8877/index.html && break; sleep 0.5; done
+          node tests/fg-probe.mjs
+
+  publish:
+    needs: audit
+    if: needs.audit.outputs.publish == 'true' && needs.audit.outputs.safe == 'true' && !inputs.drill && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: licence-publish
+    permissions:
+      contents: read
+      issues: write # close the open "needs a refresh" issue
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: master
+          ssh-key: ${{ secrets.LICENCE_DEPLOY_KEY }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: licence-data
+          path: ${{ runner.temp }}/new
+
+      - name: Fetch it again here, check it once more, then publish the one file
+        id: push
         run: |
           set -euo pipefail
-          if [ "$DRILL" = "true" ]; then
-            BRANCH=auto/licence-refresh-drill
-            export TITLE="DRILL: Licence data needs a refresh from the state register"
-          else
-            BRANCH=auto/licence-refresh
-            export TITLE="Licence data needs a refresh from the state register"
+          cp assets/data/ca.json "$RUNNER_TEMP/ca_live.json"
+          node tools/fetch-ca.mjs
+          same=$(node -e 'const fs = require("fs"); const [a, b] = process.argv.slice(1).map((f) => JSON.stringify(JSON.parse(fs.readFileSync(f, "utf8")).listings)); process.stdout.write(String(a === b))' "$RUNNER_TEMP/new/ca.json" assets/data/ca.json)
+          if [ "$same" != "true" ]; then
+            echo "::error::The list fetched here is not the list that was checked (the register refreshed in between, or the file was tampered with) - not publishing. Run it again."
+            exit 1
+          fi
+          node tools/publish-guard.mjs "$RUNNER_TEMP/ca_live.json" assets/data/ca.json
+          if [ "$(git status --porcelain)" != " M assets/data/ca.json" ]; then
+            echo "::error::Something other than the listings changed - not publishing."
+            git status --short
+            exit 1
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -C "$BRANCH"
-          if [ "$CHANGED" = "true" ]; then
-            git add assets/data/ca.json
-            git commit -m "fix: weekly licence refresh from the DCC register"
-          fi
-          git push --force origin "$BRANCH"
+          git commit -q -m "fix: weekly licence refresh from the DCC register" -- assets/data/ca.json
+          git push origin HEAD:master
+          echo "pushed=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-          if [ "${FAILING:-0}" != "0" ]; then
-            FOUND="The weekly audit found **${FAILING} live listing(s)** that no longer match the California DCC register, and **${NEW_SHOPS:-0} new licensed shop(s)** not listed yet."
-          else
-            FOUND="Every live listing still matches the California DCC register. **${NEW_SHOPS:-0} new licensed shop(s)** can be added."
-          fi
-          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/master...${BRANCH}?expand=1"
-          BODY=$(printf '%s\n\n%s\n%s\n\n%s\n\n%s\n' \
-            "$FOUND" \
-            "- Findings: ${RUN_URL} (open the run's summary)" \
-            "- Refreshed data, already re-audited clean: branch \`${BRANCH}\`" \
-            "**To fix: open the PR -> ${COMPARE} -> merge.** Render serves the repo root, so the merge is the deploy." \
-            "Rig 2: pull before your next push.")
-          EXISTING=$(gh issue list --state open --json number,title --jq '[.[] | select(.title == $ENV.TITLE)][0].number // empty')
-          if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --body "$BODY"
-          else
-            gh issue create --title "$TITLE" --body "$BODY"
-          fi
-
-      - name: Go red when the live listings were wrong
-        if: steps.verdict.outputs.state == 'drift'
+      # Ask the live site, not git: a push that never deployed is not published.
+      - name: Wait until the live site serves exactly this list
+        env:
+          LIVE: https://fast-gas-directory.onrender.com/assets/data/ca.json
         run: |
-          echo "::error::Live listings drifted from the state register - see the run summary and the open issue."
+          want=$(sha256sum < assets/data/ca.json)
+          for i in $(seq 1 40); do
+            got=$(curl -sf -m 20 "$LIVE?t=$(date +%s)$i" | sha256sum || true)
+            if [ "$got" = "$want" ]; then
+              echo "LIVE after about $((i * 15)) seconds."
+              echo "Published by itself and confirmed on the live site." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::The new list was saved but the live site is still not serving it after 10 minutes. Check the deploy on Render."
+          exit 1
+
+      - name: Close the open refresh issue, if there is one
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: Licence data needs a refresh from the state register
+        run: |
+          for n in $(gh issue list --state open --author app/github-actions --json number,title --jq '.[] | select(.title == $ENV.TITLE) | .number'); do
+            gh issue close "$n" --comment "The weekly job published the refresh by itself and confirmed it on the live site."
+          done
+
+  needs-a-person:
+    needs: [audit, publish]
+    if: ${{ !cancelled() && needs.audit.result == 'success' && (needs.audit.outputs.publish == 'true' || inputs.drill) && needs.publish.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the refresh branch
+      issues: write # raise or update the issue
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: licence-data
+          path: ${{ runner.temp }}/new
+
+      - name: Leave the refreshed data and an issue, then go red
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRILL: ${{ inputs.drill }}
+          PUSHED: ${{ needs.publish.outputs.pushed }}
+          SAFE: ${{ needs.audit.outputs.safe }}
+          FAILING: ${{ needs.audit.outputs.failing }}
+          NEW_SHOPS: ${{ needs.audit.outputs.new_shops }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          BRANCH=auto/licence-refresh
+          export TITLE="Licence data needs a refresh from the state register"
+          if [ "$DRILL" = "true" ]; then BRANCH="$BRANCH-drill"; TITLE="DRILL: $TITLE"; fi
+
+          FOUND="The weekly audit found **${FAILING:-0} live listing(s)** that no longer match the California DCC register, and **${NEW_SHOPS:-0} new licensed shop(s)** not listed yet."
+          if [ -n "$PUSHED" ]; then
+            WHY="The new list was saved to master (${PUSHED}) but the live site is not serving it. **To fix: check the deploy on Render.**"
+          else
+            cp "$RUNNER_TEMP/new/ca.json" assets/data/ca.json
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -q -C "$BRANCH"
+            git add assets/data/ca.json
+            git diff --cached --quiet || git commit -q -m "fix: weekly licence refresh from the DCC register"
+            git push --force origin "$BRANCH"
+            if [ "$DRILL" = "true" ]; then REASON="This is a fire drill: a fake listing was planted on purpose."
+            elif [ "$SAFE" = "true" ]; then REASON="The checks passed but publishing did not go through."
+            else REASON="A safety check stopped it from publishing itself, so the live site was left alone."; fi
+            WHY="${REASON} The refreshed data is on branch \`${BRANCH}\`. **To fix: read the run, then open the PR and merge -> https://github.com/${GITHUB_REPOSITORY}/compare/master...${BRANCH}?expand=1**"
+          fi
+          BODY=$(printf '%s\n\n%s\n\nThe run: %s\n\nRig 2: pull before your next push.\n' "$FOUND" "$WHY" "$RUN_URL")
+          EXISTING=$(gh issue list --state open --author app/github-actions --json number,title --jq '[.[] | select(.title == $ENV.TITLE)][0].number // empty')
+          if [ -n "$EXISTING" ]; then gh issue comment "$EXISTING" --body "$BODY"; else gh issue create --title "$TITLE" --body "$BODY"; fi
+          echo "::error::The weekly list needs a person - see the open issue."
           exit 1
