@@ -86,17 +86,27 @@ command. The blueprint sets CSP, HSTS, `X-Frame-Options`,
 
 ## Weekly licence audit (the alarm)
 
-`.github/workflows/licence-audit.yml` runs every Monday at 14:00 UTC and audits
+`.github/workflows/licence-audit.yml` runs every Monday at 14:30 UTC and audits
 every listing against the live California DCC register (`tools/audit-ca.mjs`):
 the licence is Active, a retail type, unexpired, at the same street and ZIP,
 and pinned within 50 m of the state's own coordinates. Each run first proves
 the audit still catches a planted fake.
 
-- **Drift** (a listing went stale): the run goes red and GitHub emails the
-  owner. The refreshed, re-audited data is pushed to `auto/licence-refresh`
-  and an issue links the pull request to open and merge.
-- **New shops only**: same branch and issue, the run stays green.
+- **Something changed, every check passes**: the job publishes the fresh list
+  by itself (one file, `assets/data/ca.json`, straight to master), then waits
+  until the live site serves exactly that file. Green, nobody has to act.
+- **A check stops it**: the run goes red, GitHub emails the owner, the live
+  site is left alone, and the fresh list waits on `auto/licence-refresh` with
+  an issue. The checks are the audit itself, `tools/publish-guard.mjs` (an
+  ordinary week's size and shape), `tests/fg-probe.mjs` (the real page), and a
+  second fetch in the publish job that has to match the list that was checked.
 - **Audit could not run** (register down): red, nothing changed; re-run later.
+- **Publish now**: Run workflow -> publish_now puts up a fresh copy even when no
+  listing changed; every check still applies.
+- **The key**: the publish job pushes with a deploy key kept in the
+  `licence-publish` environment, usable from master only. Delete the key under
+  Settings -> Deploy keys to turn self-publishing off; the job then goes red and
+  leaves the branch and issue instead.
 - **Fire drill**: Actions -> Weekly licence audit -> Run workflow -> drill. It
   uses its own branch (`auto/licence-refresh-drill`) and a `DRILL:` issue;
   close the issue and delete the branch afterwards.
